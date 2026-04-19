@@ -1,69 +1,60 @@
--- =============================================
--- 03_retention_cohorts.sql — ИСПРАВЛЕННАЯ ВЕРСИЯ
--- =============================================
-
 USE food_delivery;
 
-WITH user_cohorts AS (
+WITH onboarding_assignment AS (
     SELECT
         user_id,
-        ab_group,
-        device,
-        acquisition_channel,
-        city,
-        DATE(registration_date) AS reg_date,
-        DATE_SUB(DATE(registration_date), INTERVAL WEEKDAY(registration_date) DAY) AS cohort_week
-    FROM users
+        variant
+    FROM experiment_assignments
+    WHERE experiment_name = 'onboarding_bundle_v1'
 ),
-
--- Активность пользователей по дням относительно регистрации
-daily_activity AS (
+cohort_users AS (
     SELECT
-        uc.user_id,
-        uc.cohort_week,
-        uc.ab_group,
-        uc.device,
-        uc.acquisition_channel,
-        uc.city,
-        uc.reg_date,
-        DATEDIFF(DATE(o.order_date), uc.reg_date) AS day_since_reg,
-        o.order_amount
-    FROM user_cohorts uc
-    JOIN orders o ON uc.user_id = o.user_id
-    WHERE DATEDIFF(DATE(o.order_date), uc.reg_date) >= 0
+        u.user_id,
+        u.acquisition_channel,
+        a.variant,
+        DATE(u.registration_date) AS registration_day,
+        DATE_SUB(DATE(u.registration_date), INTERVAL WEEKDAY(u.registration_date) DAY) AS cohort_week
+    FROM users u
+    LEFT JOIN onboarding_assignment a
+        ON u.user_id = a.user_id
 ),
-
-cohort_metrics AS (
+activity_days AS (
+    SELECT DISTINCT
+        c.user_id,
+        c.cohort_week,
+        c.acquisition_channel,
+        c.variant,
+        DATEDIFF(DATE(e.event_date), c.registration_day) AS day_since_registration
+    FROM cohort_users c
+    INNER JOIN events e
+        ON c.user_id = e.user_id
+    WHERE e.event_type = 'app_open'
+      AND DATEDIFF(DATE(e.event_date), c.registration_day) BETWEEN 0 AND 30
+),
+cohort_sizes AS (
     SELECT
         cohort_week,
-        ab_group,
-        device,
         acquisition_channel,
-        city,
-        COUNT(DISTINCT user_id) AS cohort_size,
-
-        -- Retention по дням
-        COUNT(DISTINCT CASE WHEN day_since_reg = 0 THEN user_id END) / COUNT(DISTINCT user_id) AS ret_d0,
-        COUNT(DISTINCT CASE WHEN day_since_reg <= 1 THEN user_id END) / COUNT(DISTINCT user_id) AS ret_d1,
-        COUNT(DISTINCT CASE WHEN day_since_reg <= 7 THEN user_id END) / COUNT(DISTINCT user_id) AS ret_d7,
-        COUNT(DISTINCT CASE WHEN day_since_reg <= 14 THEN user_id END) / COUNT(DISTINCT user_id) AS ret_d14,
-        COUNT(DISTINCT CASE WHEN day_since_reg <= 30 THEN user_id END) / COUNT(DISTINCT user_id) AS ret_d30
-    FROM daily_activity
-    GROUP BY cohort_week, ab_group, device, acquisition_channel, city
-    HAVING cohort_size >= 300
+        variant,
+        COUNT(*) AS cohort_size
+    FROM cohort_users
+    GROUP BY cohort_week, acquisition_channel, variant
 )
-
 SELECT
-    cohort_week,
-    ab_group,
-    device,
-    acquisition_channel,
-    city,
-    cohort_size,
-    ROUND(ret_d0 * 100, 2)  AS ret_d0_pct,
-    ROUND(ret_d1 * 100, 2)  AS ret_d1_pct,
-    ROUND(ret_d7 * 100, 2)  AS ret_d7_pct,
-    ROUND(ret_d14 * 100, 2) AS ret_d14_pct,
-    ROUND(ret_d30 * 100, 2) AS ret_d30_pct
-FROM cohort_metrics
-ORDER BY cohort_week, ab_group, device, acquisition_channel, city;
+    c.cohort_week,
+    c.acquisition_channel,
+    c.variant,
+    s.cohort_size,
+    ROUND(100 * COUNT(DISTINCT CASE WHEN c.day_since_registration = 1 THEN c.user_id END) / s.cohort_size, 2) AS retention_d1_pct,
+    ROUND(100 * COUNT(DISTINCT CASE WHEN c.day_since_registration = 7 THEN c.user_id END) / s.cohort_size, 2) AS retention_d7_pct,
+    ROUND(100 * COUNT(DISTINCT CASE WHEN c.day_since_registration = 14 THEN c.user_id END) / s.cohort_size, 2) AS retention_d14_pct,
+    ROUND(100 * COUNT(DISTINCT CASE WHEN c.day_since_registration = 30 THEN c.user_id END) / s.cohort_size, 2) AS retention_d30_pct
+FROM activity_days c
+INNER JOIN cohort_sizes s
+    ON c.cohort_week = s.cohort_week
+   AND c.acquisition_channel = s.acquisition_channel
+   AND c.variant = s.variant
+GROUP BY c.cohort_week, c.acquisition_channel, c.variant, s.cohort_size
+HAVING s.cohort_size >= 150
+ORDER BY c.cohort_week, c.acquisition_channel, c.variant;
+
